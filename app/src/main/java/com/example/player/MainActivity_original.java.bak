@@ -1,0 +1,1370 @@
+package com.example.player;
+
+import android.content.Intent;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
+import android.text.TextUtils;
+import android.util.Range;
+import android.view.View;
+import android.webkit.MimeTypeMap;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.Nullable;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.common.util.Util;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.exoplayer.DecoderCounters;
+import androidx.media3.exoplayer.DecoderReuseEvaluation;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.ui.PlayerView;
+
+import com.google.android.material.appbar.MaterialToolbar;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends AppCompatActivity {
+
+    private static final int DECODER_MODE_DEFAULT = 0;
+    private static final int DECODER_MODE_SOFTWARE = 1;
+    private static final int DECODER_MODE_SPECIFIC = 2;
+    private static final long STATS_UPDATE_INTERVAL_MS = 500L;
+    private static final String UNKNOWN_VALUE = "unknown";
+
+    private PlayerView playerView;
+    private EditText mediaUrlInput;
+    private TextView statusText;
+    private TextView decoderStatusText;
+    private TextView sourceProfileText;
+    private TextView runtimeStatsText;
+    private TextView codecCapabilitiesText;
+    private Spinner decoderModeSpinner;
+    private Spinner specificDecoderSpinner;
+    private ExoPlayer player;
+    private boolean startAutoPlay = false;
+    private long startPosition = 0L;
+    private ActivityResultLauncher<String[]> pickLocalFileLauncher;
+    private final ExecutorService codecInfoExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final List<CodecOption> videoDecoderOptions = new ArrayList<>();
+    private String activeDecoderSignature = "";
+    private String currentSource = "";
+    @Nullable private String currentSourceMimeType;
+    private String currentContentType = UNKNOWN_VALUE;
+    private String currentVideoFormatSummary = "video format: unknown";
+    private String currentVideoSizeSummary = "surface size: unknown";
+    private String currentVideoDecoderName = UNKNOWN_VALUE;
+    private long prepareStartRealtimeMs = C.TIME_UNSET;
+    private long firstFrameElapsedMs = C.TIME_UNSET;
+    private long videoDecoderInitializationDurationMs = C.TIME_UNSET;
+    private int droppedVideoFrameCount = 0;
+    private long lastCpuSampleRealtimeMs = C.TIME_UNSET;
+    private long lastProcessCpuTimeMs = C.TIME_UNSET;
+    private float appCpuPercent = 0f;
+    private final Runnable statsUpdateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            updateRuntimeStats();
+            mainHandler.postDelayed(this, STATS_UPDATE_INTERVAL_MS);
+        }
+    };
+
+    private final AnalyticsListener debugAnalyticsListener = new AnalyticsListener() {
+        @Override
+        public void onVideoDecoderInitialized(
+                EventTime eventTime,
+                String decoderName,
+                long initializedTimestampMs,
+                long initializationDurationMs
+        ) {
+            runOnUiThread(() -> {
+                currentVideoDecoderName = decoderName;
+                videoDecoderInitializationDurationMs = initializationDurationMs;
+                updateDecoderStatus();
+            });
+        }
+
+        @Override
+        public void onVideoInputFormatChanged(
+                EventTime eventTime,
+                Format format,
+                @Nullable DecoderReuseEvaluation decoderReuseEvaluation
+        ) {
+            runOnUiThread(() -> {
+                currentVideoFormatSummary = formatVideoFormat(format);
+                updateSourceProfile();
+            });
+        }
+
+        @Override
+        public void onRenderedFirstFrame(EventTime eventTime, Object output, long renderTimeMs) {
+            runOnUiThread(() -> {
+                if (prepareStartRealtimeMs != C.TIME_UNSET && firstFrameElapsedMs == C.TIME_UNSET) {
+                    firstFrameElapsedMs = SystemClock.elapsedRealtime() - prepareStartRealtimeMs;
+                }
+                updateRuntimeStats();
+            });
+        }
+
+        @Override
+        public void onDroppedVideoFrames(EventTime eventTime, int droppedFrames, long elapsedMs) {
+            runOnUiThread(() -> {
+                droppedVideoFrameCount += droppedFrames;
+                updateRuntimeStats();
+            });
+        }
+
+        @Override
+        public void onVideoSizeChanged(EventTime eventTime, VideoSize videoSize) {
+            runOnUiThread(() -> {
+                currentVideoSizeSummary = "surface size: "
+                        + videoSize.width
+                        + "x"
+                        + videoSize.height
+                        + ", pixelRatio="
+                        + formatFloat(videoSize.pixelWidthHeightRatio);
+                updateSourceProfile();
+            });
+        }
+    };
+
+    @Override
+    protected void onCreate(@Nullable Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        MaterialToolbar toolbar = findViewById(R.id.topAppBar);
+        setSupportActionBar(toolbar);
+
+        playerView = findViewById(R.id.playerView);
+        mediaUrlInput = findViewById(R.id.mediaUrlInput);
+        statusText = findViewById(R.id.statusText);
+        decoderModeSpinner = findViewById(R.id.decoderModeSpinner);
+        specificDecoderSpinner = findViewById(R.id.specificDecoderSpinner);
+        decoderStatusText = findViewById(R.id.decoderStatusText);
+        sourceProfileText = findViewById(R.id.sourceProfileText);
+        runtimeStatsText = findViewById(R.id.runtimeStatsText);
+        codecCapabilitiesText = findViewById(R.id.codecCapabilitiesText);
+        Button loadButton = findViewById(R.id.loadButton);
+        Button pickLocalButton = findViewById(R.id.pickLocalButton);
+
+        pickLocalFileLauncher = registerForActivityResult(
+                new ActivityResultContracts.OpenDocument(),
+                this::onLocalFileSelected
+        );
+
+        setupDecoderControls();
+        loadButton.setOnClickListener(v -> prepareAndPlay(mediaUrlInput.getText().toString().trim(), true));
+        pickLocalButton.setOnClickListener(v -> pickLocalFileLauncher.launch(new String[]{"video/*", "audio/*", "*/*"}));
+        updateSourceProfile();
+        updateRuntimeStats();
+        loadCodecCapabilities();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        initializePlayer();
+        String inputUrl = mediaUrlInput.getText().toString().trim();
+        if (!TextUtils.isEmpty(inputUrl)) {
+            long resumePosition = startPosition;
+            prepareAndPlay(inputUrl, startAutoPlay);
+            if (resumePosition > 0L && player != null) {
+                player.seekTo(resumePosition);
+            }
+        } else {
+            statusText.setText(R.string.player_status_idle);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        stopRuntimeStatsUpdates();
+        releasePlayer();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        codecInfoExecutor.shutdownNow();
+    }
+
+    private void initializePlayer() {
+        if (player != null) {
+            return;
+        }
+
+        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this);
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
+        DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(this)
+                .setMediaCodecSelector(buildCodecSelector())
+                .setEnableDecoderFallback(false);
+        activeDecoderSignature = buildDecoderSelectionSignature();
+        player = new ExoPlayer.Builder(this, renderersFactory)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .build();
+        playerView.setPlayer(player);
+        player.addAnalyticsListener(debugAnalyticsListener);
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_BUFFERING) {
+                    statusText.setText(R.string.player_status_buffering);
+                } else if (playbackState == Player.STATE_READY) {
+                    statusText.setText(R.string.player_status_ready);
+                } else if (playbackState == Player.STATE_ENDED) {
+                    statusText.setText(R.string.player_status_ended);
+                }
+                updateRuntimeStats();
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                statusText.setText(getString(R.string.player_status_error, error.getErrorCodeName()));
+                Toast.makeText(MainActivity.this, error.getMessage(), Toast.LENGTH_SHORT).show();
+                updateRuntimeStats();
+            }
+        });
+        startRuntimeStatsUpdates();
+        updateDecoderStatus();
+    }
+
+    private void prepareAndPlay(String url, boolean autoPlay) {
+        if (player == null || !buildDecoderSelectionSignature().equals(activeDecoderSignature)) {
+            releasePlayer(false);
+            initializePlayer();
+        }
+        if (player == null) {
+            return;
+        }
+
+        if (TextUtils.isEmpty(url)) {
+            statusText.setText(R.string.player_status_empty);
+            mediaUrlInput.setError(getString(R.string.player_url_hint));
+            return;
+        }
+
+        mediaUrlInput.setError(null);
+        Uri mediaUri = resolveUri(url);
+        String mimeType = inferMimeType(mediaUri);
+        MediaItem mediaItem = buildMediaItem(mediaUri, mimeType);
+        resetPlaybackDebugState(url, mediaUri, mimeType);
+        player.setMediaItem(mediaItem);
+        player.setPlayWhenReady(autoPlay);
+        player.prepare();
+        statusText.setText(getString(R.string.player_status_loading, url));
+    }
+
+    private void onLocalFileSelected(@Nullable Uri uri) {
+        if (uri == null) {
+            return;
+        }
+
+        try {
+            getContentResolver().takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+            );
+        } catch (SecurityException ignored) {
+            // Immediate playback still works with the granted temporary permission.
+        }
+
+        String mediaUri = uri.toString();
+        mediaUrlInput.setText(mediaUri);
+        mediaUrlInput.setSelection(mediaUri.length());
+        statusText.setText(getString(R.string.player_status_selected_local, mediaUri));
+        prepareAndPlay(mediaUri, true);
+    }
+
+    private MediaItem buildMediaItem(Uri mediaUri, @Nullable String mimeType) {
+        MediaItem.Builder mediaItemBuilder = new MediaItem.Builder().setUri(mediaUri);
+        if (mimeType != null) {
+            mediaItemBuilder.setMimeType(mimeType);
+        }
+        return mediaItemBuilder.build();
+    }
+
+    private Uri resolveUri(String input) {
+        Uri parsedUri = Uri.parse(input);
+        if (!TextUtils.isEmpty(parsedUri.getScheme())) {
+            return parsedUri;
+        }
+        return Uri.fromFile(new File(input));
+    }
+
+    @Nullable
+    private String inferMimeType(Uri mediaUri) {
+        // Prefer the resolver MIME type for local and content Uris.
+        String resolverMimeType = getContentResolver().getType(mediaUri);
+        /*
+        // 主要是本地文件读相关字段，不会读网络流
+        String resolverMimeType = getContentResolver().getType(mediaUri);
+        */
+        if (!TextUtils.isEmpty(resolverMimeType)) {
+            if (MimeTypes.APPLICATION_M3U8.equals(resolverMimeType)
+                    || MimeTypes.APPLICATION_MPD.equals(resolverMimeType)
+                    || MimeTypes.APPLICATION_SS.equals(resolverMimeType)
+                    || resolverMimeType.startsWith("video/")
+                    || resolverMimeType.startsWith("audio/")) {
+                return resolverMimeType;
+            }
+        }
+
+        // 字符串匹配，不看末尾是因为很多url是：https://xx/live/playlist.m3u8?token=abc
+        String uriString = mediaUri.toString().toLowerCase(Locale.US);
+        // Match the full Uri so playlist suffixes still work with query parameters.
+        if (uriString.contains(".m3u8")) {
+            return MimeTypes.APPLICATION_M3U8;
+        }
+        if (uriString.contains(".mpd")) {
+            return MimeTypes.APPLICATION_MPD;
+        }
+        if (uriString.contains(".ism") || uriString.contains(".isml")) {
+            return MimeTypes.APPLICATION_SS;
+        }
+
+        String lastPathSegment = mediaUri.getLastPathSegment();
+        if (!TextUtils.isEmpty(lastPathSegment)) {
+            int lastDotIndex = lastPathSegment.lastIndexOf('.');
+            if (lastDotIndex >= 0 && lastDotIndex < lastPathSegment.length() - 1) {
+                String extension = lastPathSegment.substring(lastDotIndex + 1).toLowerCase(Locale.US);
+                String extensionMimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+                extensionMimeType = MimeTypes.normalizeMimeType(extensionMimeType);
+                if (!TextUtils.isEmpty(extensionMimeType)) {
+                    return extensionMimeType;
+                }
+            }
+        }
+
+        //
+        // Fall back to ExoPlayer's content type inference.
+        int contentType = Util.inferContentType(mediaUri);
+        if (contentType == C.CONTENT_TYPE_HLS) {
+            return MimeTypes.APPLICATION_M3U8;
+        }
+        if (contentType == C.CONTENT_TYPE_DASH) {
+            return MimeTypes.APPLICATION_MPD;
+        }
+        if (contentType == C.CONTENT_TYPE_SS) {
+            return MimeTypes.APPLICATION_SS;
+        }
+        return null;
+    }
+
+    private void setupDecoderControls() {
+        ArrayAdapter<String> modeAdapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_item,
+                Arrays.asList(
+                        getString(R.string.decoder_mode_default),
+                        getString(R.string.decoder_mode_software),
+                        getString(R.string.decoder_mode_specific)
+                )
+        );
+        modeAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        decoderModeSpinner.setAdapter(modeAdapter);
+
+        videoDecoderOptions.clear();
+        videoDecoderOptions.addAll(collectVideoDecoderOptions());
+        ArrayAdapter<CodecOption> codecAdapter = new ArrayAdapter<>(
+                this,
+                android.R.layout.simple_spinner_item,
+                videoDecoderOptions
+        );
+        codecAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        specificDecoderSpinner.setAdapter(codecAdapter);
+
+        AdapterView.OnItemSelectedListener decoderSelectionListener = new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                updateSpecificDecoderEnabled();
+                updateDecoderStatus();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+                updateSpecificDecoderEnabled();
+                updateDecoderStatus();
+            }
+        };
+        decoderModeSpinner.setOnItemSelectedListener(decoderSelectionListener);
+        specificDecoderSpinner.setOnItemSelectedListener(decoderSelectionListener);
+        updateSpecificDecoderEnabled();
+        updateDecoderStatus();
+    }
+
+    private List<CodecOption> collectVideoDecoderOptions() {
+        LinkedHashSet<String> seenCodecNames = new LinkedHashSet<>();
+        List<CodecOption> options = new ArrayList<>();
+        MediaCodecInfo[] codecInfos = new MediaCodecList(MediaCodecList.ALL_CODECS).getCodecInfos();
+        for (MediaCodecInfo codecInfo : codecInfos) {
+            if (codecInfo.isEncoder() || seenCodecNames.contains(codecInfo.getName())) {
+                continue;
+            }
+
+            List<String> videoMimeTypes = new ArrayList<>();
+            for (String mimeType : codecInfo.getSupportedTypes()) {
+                if (mimeType != null && mimeType.toLowerCase(Locale.US).startsWith("video/")) {
+                    videoMimeTypes.add(mimeType);
+                }
+            }
+            if (videoMimeTypes.isEmpty()) {
+                continue;
+            }
+
+            seenCodecNames.add(codecInfo.getName());
+            options.add(new CodecOption(
+                    codecInfo.getName(),
+                    codecInfo.getName() + " | " + TextUtils.join(", ", videoMimeTypes)
+            ));
+        }
+        if (options.isEmpty()) {
+            options.add(new CodecOption(null, "No video decoder found"));
+        }
+        return options;
+    }
+
+    private void updateSpecificDecoderEnabled() {
+        boolean enabled = getSelectedDecoderMode() == DECODER_MODE_SPECIFIC
+                && getSelectedCodecName() != null;
+        specificDecoderSpinner.setEnabled(enabled);
+        specificDecoderSpinner.setAlpha(enabled ? 1f : 0.45f);
+    }
+
+    private MediaCodecSelector buildCodecSelector() {
+        return (mimeType, requiresSecureDecoder, requiresTunnelingDecoder) -> {
+            int selectedMode = getSelectedDecoderMode();
+            if (selectedMode == DECODER_MODE_SOFTWARE) {
+                return MediaCodecSelector.PREFER_SOFTWARE.getDecoderInfos(
+                        mimeType,
+                        requiresSecureDecoder,
+                        requiresTunnelingDecoder
+                );
+            }
+
+            List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> decoderInfos =
+                    MediaCodecSelector.DEFAULT.getDecoderInfos(
+                            mimeType,
+                            requiresSecureDecoder,
+                            requiresTunnelingDecoder
+                    );
+            String selectedCodecName = getSelectedCodecName();
+            if (selectedMode != DECODER_MODE_SPECIFIC || TextUtils.isEmpty(selectedCodecName)) {
+                return decoderInfos;
+            }
+
+            List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> filteredDecoderInfos =
+                    new ArrayList<>();
+            for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo decoderInfo : decoderInfos) {
+                if (selectedCodecName.equals(decoderInfo.name)) {
+                    filteredDecoderInfos.add(decoderInfo);
+                }
+            }
+            return filteredDecoderInfos;
+        };
+    }
+
+    private int getSelectedDecoderMode() {
+        if (decoderModeSpinner == null) {
+            return DECODER_MODE_DEFAULT;
+        }
+        int selectedPosition = decoderModeSpinner.getSelectedItemPosition();
+        return selectedPosition < 0 ? DECODER_MODE_DEFAULT : selectedPosition;
+    }
+
+    @Nullable
+    private String getSelectedCodecName() {
+        if (specificDecoderSpinner == null) {
+            return null;
+        }
+        Object selectedItem = specificDecoderSpinner.getSelectedItem();
+        if (!(selectedItem instanceof CodecOption)) {
+            return null;
+        }
+        return ((CodecOption) selectedItem).codecName;
+    }
+
+    private String buildDecoderSelectionSignature() {
+        return getSelectedDecoderMode() + ":" + getSelectedCodecName();
+    }
+
+    private String describeSelectedDecoderMode() {
+        switch (getSelectedDecoderMode()) {
+            case DECODER_MODE_SOFTWARE:
+                return getString(R.string.decoder_mode_software);
+            case DECODER_MODE_SPECIFIC:
+                String codecName = getSelectedCodecName();
+                return getString(R.string.decoder_mode_specific)
+                        + " ("
+                        + (TextUtils.isEmpty(codecName) ? "none" : codecName)
+                        + ")";
+            case DECODER_MODE_DEFAULT:
+            default:
+                return getString(R.string.decoder_mode_default);
+        }
+    }
+
+    private void resetPlaybackDebugState(String source, Uri mediaUri, @Nullable String mimeType) {
+        currentSource = source;
+        currentSourceMimeType = mimeType;
+        currentContentType = describeContentType(Util.inferContentType(mediaUri));
+        currentVideoFormatSummary = "video format: unknown";
+        currentVideoSizeSummary = "surface size: unknown";
+        currentVideoDecoderName = UNKNOWN_VALUE;
+        prepareStartRealtimeMs = SystemClock.elapsedRealtime();
+        firstFrameElapsedMs = C.TIME_UNSET;
+        videoDecoderInitializationDurationMs = C.TIME_UNSET;
+        droppedVideoFrameCount = 0;
+        lastCpuSampleRealtimeMs = C.TIME_UNSET;
+        lastProcessCpuTimeMs = C.TIME_UNSET;
+        appCpuPercent = 0f;
+        updateSourceProfile();
+        updateDecoderStatus();
+        updateRuntimeStats();
+    }
+
+    private void updateDecoderStatus() {
+        if (decoderStatusText == null) {
+            return;
+        }
+
+        StringBuilder status = new StringBuilder();
+        status.append("selected policy: ").append(describeSelectedDecoderMode()).append('\n');
+        status.append("active policy: ").append(activeDecoderSignature).append('\n');
+        status.append("actual decoder: ").append(currentVideoDecoderName).append('\n');
+        status.append("decoder init: ")
+                .append(formatDurationMs(videoDecoderInitializationDurationMs))
+                .append('\n');
+        status.append("fallback: disabled");
+        decoderStatusText.setText(status.toString());
+    }
+
+    private void updateSourceProfile() {
+        if (sourceProfileText == null) {
+            return;
+        }
+
+        StringBuilder profile = new StringBuilder();
+        profile.append("source: ")
+                .append(TextUtils.isEmpty(currentSource) ? "none" : currentSource)
+                .append('\n');
+        profile.append("inferred mime: ")
+                .append(TextUtils.isEmpty(currentSourceMimeType) ? UNKNOWN_VALUE : currentSourceMimeType)
+                .append('\n');
+        profile.append("content type: ").append(currentContentType).append('\n');
+        profile.append(currentVideoFormatSummary).append('\n');
+        profile.append(currentVideoSizeSummary);
+        sourceProfileText.setText(profile.toString());
+    }
+
+    private void updateRuntimeStats() {
+        if (runtimeStatsText == null) {
+            return;
+        }
+        if (player == null) {
+            runtimeStatsText.setText(R.string.runtime_stats_idle);
+            return;
+        }
+
+        DecoderCounters videoCounters = player.getVideoDecoderCounters();
+        StringBuilder stats = new StringBuilder();
+        stats.append("state: ").append(describePlaybackState(player.getPlaybackState())).append('\n');
+        stats.append("playWhenReady: ").append(player.getPlayWhenReady()).append('\n');
+        stats.append("position/buffered: ")
+                .append(player.getCurrentPosition())
+                .append(" / ")
+                .append(player.getTotalBufferedDuration())
+                .append(" ms\n");
+        stats.append("first frame: ").append(formatDurationMs(firstFrameElapsedMs)).append('\n');
+        stats.append("dropped events total: ").append(droppedVideoFrameCount).append('\n');
+        stats.append("app cpu: ").append(formatFloat(sampleAppCpuPercent())).append("% of device\n");
+
+        if (videoCounters == null) {
+            stats.append("video counters: unavailable");
+            runtimeStatsText.setText(stats.toString());
+            return;
+        }
+
+        videoCounters.ensureUpdated();
+        int approximateBacklog = videoCounters.queuedInputBufferCount
+                - videoCounters.renderedOutputBufferCount
+                - videoCounters.skippedOutputBufferCount
+                - videoCounters.droppedBufferCount;
+        stats.append("decoder init/release: ")
+                .append(videoCounters.decoderInitCount)
+                .append(" / ")
+                .append(videoCounters.decoderReleaseCount)
+                .append('\n');
+        stats.append("queued input: ").append(videoCounters.queuedInputBufferCount).append('\n');
+        stats.append("rendered output: ").append(videoCounters.renderedOutputBufferCount).append('\n');
+        stats.append("skipped output: ").append(videoCounters.skippedOutputBufferCount).append('\n');
+        stats.append("dropped buffers: ")
+                .append(videoCounters.droppedBufferCount)
+                .append(" (input=")
+                .append(videoCounters.droppedInputBufferCount)
+                .append(")\n");
+        stats.append("max consecutive drops: ")
+                .append(videoCounters.maxConsecutiveDroppedBufferCount)
+                .append('\n');
+        stats.append("approx backlog: ").append(approximateBacklog).append('\n');
+        stats.append("avg frame offset: ")
+                .append(formatAverageFrameOffset(videoCounters));
+        runtimeStatsText.setText(stats.toString());
+    }
+
+    private float sampleAppCpuPercent() {
+        long nowRealtimeMs = SystemClock.elapsedRealtime();
+        long processCpuTimeMs = Process.getElapsedCpuTime();
+        if (lastCpuSampleRealtimeMs == C.TIME_UNSET || lastProcessCpuTimeMs == C.TIME_UNSET) {
+            lastCpuSampleRealtimeMs = nowRealtimeMs;
+            lastProcessCpuTimeMs = processCpuTimeMs;
+            return appCpuPercent;
+        }
+
+        long elapsedRealtimeMs = nowRealtimeMs - lastCpuSampleRealtimeMs;
+        long elapsedCpuMs = processCpuTimeMs - lastProcessCpuTimeMs;
+        lastCpuSampleRealtimeMs = nowRealtimeMs;
+        lastProcessCpuTimeMs = processCpuTimeMs;
+        if (elapsedRealtimeMs <= 0L) {
+            return appCpuPercent;
+        }
+
+        int coreCount = Math.max(1, Runtime.getRuntime().availableProcessors());
+        appCpuPercent = (elapsedCpuMs * 100f) / (elapsedRealtimeMs * coreCount);
+        return appCpuPercent;
+    }
+
+    private void startRuntimeStatsUpdates() {
+        mainHandler.removeCallbacks(statsUpdateRunnable);
+        mainHandler.post(statsUpdateRunnable);
+    }
+
+    private void stopRuntimeStatsUpdates() {
+        mainHandler.removeCallbacks(statsUpdateRunnable);
+    }
+
+    private String formatVideoFormat(Format format) {
+        StringBuilder builder = new StringBuilder();
+        builder.append("video format: ");
+        builder.append(TextUtils.isEmpty(format.sampleMimeType) ? UNKNOWN_VALUE : format.sampleMimeType);
+        builder.append(", codecs=")
+                .append(TextUtils.isEmpty(format.codecs) ? UNKNOWN_VALUE : format.codecs);
+        builder.append(", size=")
+                .append(formatDimension(format.width))
+                .append("x")
+                .append(formatDimension(format.height));
+        builder.append(", fps=").append(formatFrameRate(format.frameRate));
+        builder.append(", bitrate=").append(formatBitrate(format.averageBitrate, format.peakBitrate));
+        return builder.toString();
+    }
+
+    private String formatAverageFrameOffset(DecoderCounters counters) {
+        if (counters.videoFrameProcessingOffsetCount <= 0) {
+            return "unavailable";
+        }
+        float averageOffsetMs = counters.totalVideoFrameProcessingOffsetUs
+                / 1000f
+                / counters.videoFrameProcessingOffsetCount;
+        return formatFloat(averageOffsetMs) + " ms";
+    }
+
+    private String formatBitrate(int averageBitrate, int peakBitrate) {
+        if (averageBitrate == Format.NO_VALUE && peakBitrate == Format.NO_VALUE) {
+            return UNKNOWN_VALUE;
+        }
+        if (averageBitrate != Format.NO_VALUE) {
+            return averageBitrate + " bps avg";
+        }
+        return peakBitrate + " bps peak";
+    }
+
+    private String formatDimension(int value) {
+        return value == Format.NO_VALUE ? "?" : String.valueOf(value);
+    }
+
+    private String formatFrameRate(float frameRate) {
+        return frameRate == Format.NO_VALUE ? UNKNOWN_VALUE : formatFloat(frameRate);
+    }
+
+    private String formatDurationMs(long durationMs) {
+        return durationMs == C.TIME_UNSET ? "unavailable" : durationMs + " ms";
+    }
+
+    private String formatFloat(float value) {
+        return String.format(Locale.US, "%.2f", value);
+    }
+
+    private String describePlaybackState(int playbackState) {
+        switch (playbackState) {
+            case Player.STATE_BUFFERING:
+                return "BUFFERING";
+            case Player.STATE_READY:
+                return "READY";
+            case Player.STATE_ENDED:
+                return "ENDED";
+            case Player.STATE_IDLE:
+            default:
+                return "IDLE";
+        }
+    }
+
+    private String describeContentType(int contentType) {
+        switch (contentType) {
+            case C.CONTENT_TYPE_DASH:
+                return "DASH";
+            case C.CONTENT_TYPE_SS:
+                return "SmoothStreaming";
+            case C.CONTENT_TYPE_HLS:
+                return "HLS";
+            case C.CONTENT_TYPE_RTSP:
+                return "RTSP";
+            case C.CONTENT_TYPE_OTHER:
+            default:
+                return "Progressive/other";
+        }
+    }
+
+    private void loadCodecCapabilities() {
+        codecCapabilitiesText.setText(R.string.codec_capabilities_loading);
+        codecInfoExecutor.execute(() -> {
+            final String report;
+            try {
+                report = buildCodecCapabilitiesReport();
+            } catch (RuntimeException e) {
+                String message = e.getMessage();
+                if (TextUtils.isEmpty(message)) {
+                    message = e.getClass().getSimpleName();
+                }
+                final String errorMessage = getString(R.string.codec_capabilities_failed, message);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        codecCapabilitiesText.setText(errorMessage);
+                    }
+                });
+                return;
+            }
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    codecCapabilitiesText.setText(report);
+                }
+            });
+        });
+    }
+
+    private String buildCodecCapabilitiesReport() {
+        MediaCodecInfo[] codecInfos = new MediaCodecList(MediaCodecList.ALL_CODECS).getCodecInfos();
+        List<MediaCodecInfo> decoders = new ArrayList<>();
+        List<MediaCodecInfo> encoders = new ArrayList<>();
+        for (MediaCodecInfo codecInfo : codecInfos) {
+            if (codecInfo.isEncoder()) {
+                encoders.add(codecInfo);
+            } else {
+                decoders.add(codecInfo);
+            }
+        }
+
+        StringBuilder report = new StringBuilder();
+        report.append("Android ")
+                .append(Build.VERSION.RELEASE)
+                .append(" (API ")
+                .append(Build.VERSION.SDK_INT)
+                .append(")\n");
+        report.append("Codec 总数: ").append(codecInfos.length).append('\n');
+        report.append("Decoder: ").append(decoders.size()).append(" 个\n");
+        report.append("Encoder: ").append(encoders.size()).append(" 个\n\n");
+
+        report.setLength(0);
+        report.append("Android ")
+                .append(Build.VERSION.RELEASE)
+                .append(" (API ")
+                .append(Build.VERSION.SDK_INT)
+                .append(")\n");
+        report.append("Codec count: ").append(codecInfos.length).append('\n');
+        report.append("Decoder count: ").append(decoders.size()).append('\n');
+        report.append("Encoder count: ").append(encoders.size()).append("\n\n");
+
+        appendCodecSection(report, "Decoders", decoders);
+        report.append('\n');
+        appendCodecSection(report, "Encoders", encoders);
+        return report.toString().trim();
+    }
+
+    private void appendCodecSection(StringBuilder report, String title, List<MediaCodecInfo> codecInfos) {
+        report.append("[").append(title).append("]\n");
+        if (codecInfos.isEmpty()) {
+            report.append("  none\n");
+            return;
+            /*
+            report.append("  无\n");
+            return;
+            */
+        }
+
+        for (int index = 0; index < codecInfos.size(); index++) {
+            MediaCodecInfo codecInfo = codecInfos.get(index);
+            report.append(index + 1)
+                    .append(". ")
+                    .append(codecInfo.getName())
+                    .append('\n');
+            report.append("  kind: ")
+                    .append(codecInfo.isEncoder() ? "encoder" : "decoder")
+                    .append('\n');
+            report.append("  impl: ").append(describeImplementation(codecInfo)).append('\n');
+
+            String[] supportedTypes = codecInfo.getSupportedTypes();
+            Arrays.sort(supportedTypes);
+            report.append("  mimeTypes: ").append(TextUtils.join(", ", supportedTypes)).append('\n');
+
+            for (String mimeType : supportedTypes) {
+                report.append("  - ").append(mimeType).append('\n');
+                appendCapabilities(report, codecInfo, mimeType);
+            }
+
+            if (index < codecInfos.size() - 1) {
+                report.append('\n');
+            }
+        }
+    }
+
+    private void appendCapabilities(StringBuilder report, MediaCodecInfo codecInfo, String mimeType) {
+        MediaCodecInfo.CodecCapabilities capabilities;
+        try {
+            capabilities = codecInfo.getCapabilitiesForType(mimeType);
+        } catch (IllegalArgumentException e) {
+            report.append("    capabilities: unavailable (").append(e.getMessage()).append(")\n");
+            return;
+        }
+
+        report.append("    max instances: ").append(capabilities.getMaxSupportedInstances()).append('\n');
+        report.append("    features: ").append(describeFeatures(capabilities)).append('\n');
+        report.append("    profile/level: ").append(describeProfileLevels(mimeType, capabilities.profileLevels)).append('\n');
+
+        MediaCodecInfo.VideoCapabilities videoCapabilities = capabilities.getVideoCapabilities();
+        if (videoCapabilities != null) {
+            report.append("    video caps: ")
+                    .append("size=")
+                    .append(formatRange(videoCapabilities.getSupportedWidths()))
+                    .append(" x ")
+                    .append(formatRange(videoCapabilities.getSupportedHeights()))
+                    .append(", fps=")
+                    .append(formatRange(videoCapabilities.getSupportedFrameRates()))
+                    .append(", bitrate=")
+                    .append(formatRange(videoCapabilities.getBitrateRange()))
+                    .append(", alignment=")
+                    .append(videoCapabilities.getWidthAlignment())
+                    .append("x")
+                    .append(videoCapabilities.getHeightAlignment())
+                    .append('\n');
+        }
+
+        MediaCodecInfo.AudioCapabilities audioCapabilities = capabilities.getAudioCapabilities();
+        if (audioCapabilities != null) {
+            int[] sampleRates = audioCapabilities.getSupportedSampleRates();
+            report.append("    audio caps: ")
+                    .append("sampleRates=")
+                    .append(describeSampleRates(audioCapabilities, sampleRates))
+                    .append(", maxChannels=")
+                    .append(audioCapabilities.getMaxInputChannelCount())
+                    .append(", bitrate=")
+                    .append(formatRange(audioCapabilities.getBitrateRange()))
+                    .append('\n');
+        }
+
+        if (codecInfo.isEncoder()) {
+            MediaCodecInfo.EncoderCapabilities encoderCapabilities = capabilities.getEncoderCapabilities();
+            if (encoderCapabilities != null) {
+                report.append("    encoder caps: ")
+                        .append("bitrateModes=")
+                        .append(describeBitrateModes(encoderCapabilities))
+                        .append(", complexity=")
+                        .append(formatRange(encoderCapabilities.getComplexityRange()));
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    report.append(", quality=").append(formatRange(encoderCapabilities.getQualityRange()));
+                }
+                report.append('\n');
+            }
+        }
+    }
+
+    private String describeImplementation(MediaCodecInfo codecInfo) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return "hardware/software detail unavailable before API 29";
+        }
+
+        List<String> tags = new ArrayList<>();
+        if (codecInfo.isHardwareAccelerated()) {
+            tags.add("hardware");
+        }
+        if (codecInfo.isSoftwareOnly()) {
+            tags.add("software");
+        }
+        if (codecInfo.isVendor()) {
+            tags.add("vendor");
+        }
+        if (codecInfo.isAlias()) {
+            tags.add("alias");
+        }
+        if (tags.isEmpty()) {
+            tags.add("unspecified");
+        }
+        return TextUtils.join(", ", tags);
+    }
+
+    private String describeFeatures(MediaCodecInfo.CodecCapabilities capabilities) {
+        List<String> supportedFeatures = new ArrayList<>();
+        appendFeature(supportedFeatures, capabilities, MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback, "adaptive");
+        appendFeature(supportedFeatures, capabilities, MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback, "secure");
+        appendFeature(supportedFeatures, capabilities, MediaCodecInfo.CodecCapabilities.FEATURE_TunneledPlayback, "tunneled");
+        appendFeature(supportedFeatures, capabilities, MediaCodecInfo.CodecCapabilities.FEATURE_PartialFrame, "partial-frame");
+        if (supportedFeatures.isEmpty()) {
+            return "none";
+        }
+        return TextUtils.join(", ", supportedFeatures);
+    }
+
+    private void appendFeature(
+            List<String> supportedFeatures,
+            MediaCodecInfo.CodecCapabilities capabilities,
+            String feature,
+            String label
+    ) {
+        if (capabilities.isFeatureSupported(feature)) {
+            if (capabilities.isFeatureRequired(feature)) {
+                supportedFeatures.add(label + " (required)");
+            } else {
+                supportedFeatures.add(label);
+            }
+        }
+    }
+
+    private String describeProfileLevels(
+            String mimeType,
+            MediaCodecInfo.CodecProfileLevel[] profileLevels
+    ) {
+        if (profileLevels == null || profileLevels.length == 0) {
+            return "unspecified";
+        }
+
+        LinkedHashSet<String> labels = new LinkedHashSet<>();
+        for (MediaCodecInfo.CodecProfileLevel profileLevel : profileLevels) {
+            labels.add(formatProfileLevel(mimeType, profileLevel));
+        }
+        return TextUtils.join(", ", labels);
+    }
+
+    private String formatProfileLevel(String mimeType, MediaCodecInfo.CodecProfileLevel profileLevel) {
+        String profileName = getProfileName(mimeType, profileLevel.profile);
+        String levelName = getLevelName(mimeType, profileLevel.level);
+        return profileName + "@" + levelName;
+    }
+
+    private String getProfileName(String mimeType, int profile) {
+        switch (mimeType) {
+            case MimeTypes.VIDEO_H264:
+                switch (profile) {
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline:
+                        return "Baseline";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileMain:
+                        return "Main";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileExtended:
+                        return "Extended";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileHigh:
+                        return "High";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10:
+                        return "High10";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileHigh422:
+                        return "High422";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileHigh444:
+                        return "High444";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline:
+                        return "ConstrainedBaseline";
+                    case MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedHigh:
+                        return "ConstrainedHigh";
+                    default:
+                        return "profile=" + profile;
+                }
+            case MimeTypes.VIDEO_H265:
+                switch (profile) {
+                    case MediaCodecInfo.CodecProfileLevel.HEVCProfileMain:
+                        return "Main";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10:
+                        return "Main10";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCProfileMainStill:
+                        return "MainStill";
+                    default:
+                        return "profile=" + profile;
+                }
+            case MimeTypes.VIDEO_VP9:
+                switch (profile) {
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile0:
+                        return "Profile0";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile1:
+                        return "Profile1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile2:
+                        return "Profile2";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile3:
+                        return "Profile3";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR:
+                        return "Profile2HDR";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR:
+                        return "Profile3HDR";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus:
+                        return "Profile2HDR10Plus";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR10Plus:
+                        return "Profile3HDR10Plus";
+                    default:
+                        return "profile=" + profile;
+                }
+            case MimeTypes.VIDEO_AV1:
+                switch (profile) {
+                    case MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8:
+                        return "Main8";
+                    case MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10:
+                        return "Main10";
+                    default:
+                        return "profile=" + profile;
+                }
+            case MimeTypes.AUDIO_AAC:
+                switch (profile) {
+                    case MediaCodecInfo.CodecProfileLevel.AACObjectLC:
+                        return "LC";
+                    case MediaCodecInfo.CodecProfileLevel.AACObjectHE:
+                        return "HE";
+                    case MediaCodecInfo.CodecProfileLevel.AACObjectHE_PS:
+                        return "HE-PS";
+                    case MediaCodecInfo.CodecProfileLevel.AACObjectELD:
+                        return "ELD";
+                    case MediaCodecInfo.CodecProfileLevel.AACObjectXHE:
+                        return "xHE";
+                    default:
+                        return "profile=" + profile;
+                }
+            default:
+                return "profile=" + profile;
+        }
+    }
+
+    private String getLevelName(String mimeType, int level) {
+        switch (mimeType) {
+            case MimeTypes.VIDEO_H264:
+                switch (level) {
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel1:
+                        return "1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel1b:
+                        return "1b";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel11:
+                        return "1.1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel12:
+                        return "1.2";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel13:
+                        return "1.3";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel2:
+                        return "2";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel21:
+                        return "2.1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel22:
+                        return "2.2";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel3:
+                        return "3";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel31:
+                        return "3.1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel32:
+                        return "3.2";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel4:
+                        return "4";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel41:
+                        return "4.1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel42:
+                        return "4.2";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel5:
+                        return "5";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel51:
+                        return "5.1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel52:
+                        return "5.2";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel6:
+                        return "6";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel61:
+                        return "6.1";
+                    case MediaCodecInfo.CodecProfileLevel.AVCLevel62:
+                        return "6.2";
+                    default:
+                        return "level=" + level;
+                }
+            case MimeTypes.VIDEO_H265:
+                switch (level) {
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel1:
+                        return "MainTier1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel2:
+                        return "MainTier2";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel21:
+                        return "MainTier2.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel3:
+                        return "MainTier3";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31:
+                        return "MainTier3.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4:
+                        return "MainTier4";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41:
+                        return "MainTier4.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5:
+                        return "MainTier5";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51:
+                        return "MainTier5.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel52:
+                        return "MainTier5.2";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel6:
+                        return "MainTier6";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel61:
+                        return "MainTier6.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel62:
+                        return "MainTier6.2";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel1:
+                        return "HighTier1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel2:
+                        return "HighTier2";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel21:
+                        return "HighTier2.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel3:
+                        return "HighTier3";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel31:
+                        return "HighTier3.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel4:
+                        return "HighTier4";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel41:
+                        return "HighTier4.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel5:
+                        return "HighTier5";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel51:
+                        return "HighTier5.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel52:
+                        return "HighTier5.2";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel6:
+                        return "HighTier6";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel61:
+                        return "HighTier6.1";
+                    case MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel62:
+                        return "HighTier6.2";
+                    default:
+                        return "level=" + level;
+                }
+            case MimeTypes.VIDEO_VP9:
+                switch (level) {
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level1:
+                        return "1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level11:
+                        return "1.1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level2:
+                        return "2";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level21:
+                        return "2.1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level3:
+                        return "3";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level31:
+                        return "3.1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level4:
+                        return "4";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level41:
+                        return "4.1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level5:
+                        return "5";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level51:
+                        return "5.1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level52:
+                        return "5.2";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level6:
+                        return "6";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level61:
+                        return "6.1";
+                    case MediaCodecInfo.CodecProfileLevel.VP9Level62:
+                        return "6.2";
+                    default:
+                        return "level=" + level;
+                }
+            case MimeTypes.VIDEO_AV1:
+                switch (level) {
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level2:
+                        return "2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level21:
+                        return "2.1";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level22:
+                        return "2.2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level23:
+                        return "2.3";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level3:
+                        return "3";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level31:
+                        return "3.1";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level32:
+                        return "3.2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level33:
+                        return "3.3";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level4:
+                        return "4";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level41:
+                        return "4.1";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level42:
+                        return "4.2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level43:
+                        return "4.3";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level5:
+                        return "5";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level51:
+                        return "5.1";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level52:
+                        return "5.2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level53:
+                        return "5.3";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level6:
+                        return "6";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level61:
+                        return "6.1";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level62:
+                        return "6.2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level63:
+                        return "6.3";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level7:
+                        return "7";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level71:
+                        return "7.1";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level72:
+                        return "7.2";
+                    case MediaCodecInfo.CodecProfileLevel.AV1Level73:
+                        return "7.3";
+                    default:
+                        return "level=" + level;
+                }
+            default:
+                return level == 0 ? "-" : "level=" + level;
+        }
+    }
+
+    private String describeBitrateModes(MediaCodecInfo.EncoderCapabilities encoderCapabilities) {
+        List<String> modes = new ArrayList<>();
+        if (encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ)) {
+            modes.add("CQ");
+        }
+        if (encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)) {
+            modes.add("VBR");
+        }
+        if (encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
+            modes.add("CBR");
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD)) {
+            modes.add("CBR_FD");
+        }
+        return modes.isEmpty() ? "none" : TextUtils.join("/", modes);
+    }
+
+    private String formatRange(Range<Integer> range) {
+        return range.getLower() + "-" + range.getUpper();
+    }
+
+    private String describeSampleRates(
+            MediaCodecInfo.AudioCapabilities audioCapabilities,
+            @Nullable int[] sampleRates
+    ) {
+        if (sampleRates != null && sampleRates.length > 0) {
+            Arrays.sort(sampleRates);
+            return joinInts(sampleRates);
+        }
+
+        Range<Integer>[] sampleRateRanges = audioCapabilities.getSupportedSampleRateRanges();
+        if (sampleRateRanges == null || sampleRateRanges.length == 0) {
+            return "unspecified";
+        }
+
+        StringBuilder builder = new StringBuilder();
+        for (int index = 0; index < sampleRateRanges.length; index++) {
+            if (index > 0) {
+                builder.append(", ");
+            }
+            builder.append(formatRange(sampleRateRanges[index]));
+        }
+        return builder.toString();
+    }
+
+    private String joinInts(int[] values) {
+        StringBuilder builder = new StringBuilder();
+        for (int index = 0; index < values.length; index++) {
+            if (index > 0) {
+                builder.append(", ");
+            }
+            builder.append(values[index]);
+        }
+        return builder.toString();
+    }
+
+    private void releasePlayer() {
+        releasePlayer(true);
+    }
+
+    private void releasePlayer(boolean rememberPosition) {
+        if (player == null) {
+            return;
+        }
+
+        if (rememberPosition) {
+            startPosition = player.getCurrentPosition();
+            startAutoPlay = player.getPlayWhenReady();
+        } else {
+            startPosition = 0L;
+            startAutoPlay = false;
+        }
+        player.removeAnalyticsListener(debugAnalyticsListener);
+        player.release();
+        player = null;
+        playerView.setPlayer(null);
+    }
+
+    private static final class CodecOption {
+        @Nullable public final String codecName;
+        private final String label;
+
+        private CodecOption(@Nullable String codecName, String label) {
+            this.codecName = codecName;
+            this.label = label;
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
+}

@@ -1,0 +1,33 @@
+﻿<resources>
+    <string name="app_name">Simple Player</string>
+    <string name="player_heading">Android ExoPlayer Demo</string>
+    <string name="player_subheading">支持网络播放与本地播放，可直接输入 URL，或选择本地媒体文件。HLS(.m3u8) 与 DASH(.mpd) 会自动识别。</string>
+    <string name="player_url_hint">输入 http(s)、file、content 地址或本地文件路径</string>
+    <string name="player_button_load">播放当前地址</string>
+    <string name="player_button_pick_local">选择本地文件</string>
+    <string name="player_status_idle">等待播放</string>
+    <string name="player_status_empty">请先输入地址或选择本地文件</string>
+    <string name="player_status_buffering">正在缓冲...</string>
+    <string name="player_status_ready">播放器已就绪</string>
+    <string name="player_status_ended">播放完成</string>
+    <string name="player_status_loading">正在加载：%1$s</string>
+    <string name="player_status_analyzing">正在解析媒体轨道：%1$s</string>
+    <string name="player_status_analyzed">解析完成，视频解码 MIME：%1$s</string>
+    <string name="player_status_error">播放失败：%1$s</string>
+    <string name="player_status_selected_local">已选择本地文件：%1$s</string>
+    <string name="player_status_pick_local_failed">无法访问选择的本地文件</string>
+    <string name="decoder_debug_heading">解码器选择</string>
+    <string name="decoder_debug_subheading">选择默认策略、优先软解，或指定某个视频 decoder。修改后点击播放会重建播放器并应用新策略。</string>
+    <string name="decoder_mode_default">Default</string>
+    <string name="decoder_mode_software">Prefer software</string>
+    <string name="decoder_mode_specific">Specific codec</string>
+    <string name="decoder_status_idle">decoder 尚未初始化</string>
+    <string name="source_profile_heading">Source Profile</string>
+    <string name="source_profile_idle">尚未加载源</string>
+    <string name="runtime_stats_heading">Runtime Stats</string>
+    <string name="runtime_stats_idle">等待播放数据</string>
+    <string name="codec_capabilities_heading">设备 MediaCodec 能力</string>
+    <string name="codec_capabilities_subheading">通过 MediaCodecList / MediaCodecInfo 枚举当前设备实际支持的 encoder、decoder、MIME type、profile/level 以及视频/音频能力范围。</string>
+    <string name="codec_capabilities_loading">正在读取设备编解码能力...</string>
+    <string name="codec_capabilities_failed">读取设备编解码能力失败：%1$s</string>
+</resources>
